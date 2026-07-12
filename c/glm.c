@@ -615,6 +615,7 @@ static _Atomic int g_cur_moe_layer=-1;   /* massimo layer moe in cui il MAIN e' 
 static _Atomic int g_pilot_inflight=-1;  /* layer che il worker sta REAL-caricando adesso (-1 = idle) */
 static _Atomic long g_pilot_loads=0;     /* load cross-layer VERI completati (banda spesa) */
 static _Atomic long g_pilot_drops=0;     /* predizioni scartate perche' il main possiede gia' il layer */
+static _Atomic long g_pilot_deferred=0;  /* LAYERED: speculazioni saltate perche' il pool critico (PIPE) era attivo */
 /* sceglie il formato da `bits`: >=16 f32, 5..8 int8, <=4 int4-packed */
 static void qt_alloc(QT *t, int O, int I, int bits){
     t->O=O; t->I=I; t->qf=NULL; t->q8=NULL; t->q4=NULL; t->s=NULL;
@@ -1048,6 +1049,7 @@ typedef struct {
     _Atomic int eids[64];                         /* current batch expert ids */
     _Atomic int layer;                            /* current batch layer */
     _Atomic int ready[64];                        /* per-slot load-done flag */
+    _Atomic int pending;                          /* LAYERED: critical loads dispatched-not-done (gen L); PILOT gen L+1 yields while >0 */
     pthread_mutex_t mx; pthread_cond_t cv;        /* ONLY for parking/waking idle workers */
     Model *m;
     pthread_t th[16]; int nw; int started;
@@ -1073,6 +1075,7 @@ static void *pipe_worker(void *arg){
                 int eid=atomic_load_explicit(&p->eids[i],memory_order_relaxed); /* AFTER winning CAS */
                 expert_load(p->m,L,eid,&p->m->ws[i],1);  /* needed-now load: fatal on I/O error (matches serial path) */
                 atomic_store_explicit(&p->ready[i],1,memory_order_release);
+                atomic_fetch_sub_explicit(&p->pending,1,memory_order_relaxed); /* LAYERED: this critical load done */
             }
             /* CAS failed → another worker advanced index (or gen advanced): re-loop */
         }
@@ -1093,6 +1096,7 @@ static void pipe_init(Model *m){
 static void pipe_dispatch(Model *m,int layer,const int *eids,int njobs){
     g_pp.m=m;
     atomic_store_explicit(&g_pp.njobs,njobs,memory_order_relaxed);
+    atomic_store_explicit(&g_pp.pending,njobs,memory_order_relaxed);   /* LAYERED: critical loads in flight for this block */
     atomic_store_explicit(&g_pp.layer,layer,memory_order_relaxed);
     for(int q=0;q<njobs;q++) atomic_store_explicit(&g_pp.eids[q],eids[q],memory_order_relaxed);
     for(int q=0;q<njobs;q++) atomic_store_explicit(&g_pp.ready[q],0,memory_order_relaxed); /* reset BEFORE publish */
@@ -1502,6 +1506,14 @@ static Model *pilot_m=NULL;
  * l'invariante di sicurezza accanto a g_pilot_real. Il pread (lento) gira FUORI dal lock;
  * il lock protegge solo la scelta/pubblicazione dello slot e l'handshake col main. */
 static void pilot_realload(Model *m, int layer, int eid){
+    /* LAYERED generations: the critical PIPE pool serves the CURRENT layer (gen L);
+     * this speculative load is for a FUTURE layer (gen L+1). While critical loads
+     * are in flight, yield the NVMe to them — spend speculative bandwidth only in
+     * the pipe-idle window (i.e. while the main thread is doing matmul). */
+    if(g_pipe && atomic_load_explicit(&g_pp.pending,memory_order_relaxed)>0){
+        atomic_fetch_add_explicit(&g_pilot_deferred,1,memory_order_relaxed);
+        return;
+    }
     pthread_mutex_lock(&g_pilot_mx);
     if(layer <= atomic_load_explicit(&g_cur_moe_layer,memory_order_acquire)){
         atomic_fetch_add_explicit(&g_pilot_drops,1,memory_order_relaxed);
@@ -2090,9 +2102,10 @@ static void run_text(Model *m, const char *snap, const char *prompt, int ngen){
     if(g_cuda_enabled) cuda_stats_print();
 #endif
     profile_print(m,dt);
-    if(g_pilot_real) printf("PILOT_REAL: %ld load cross-layer completati, %ld scartati (main gia' sul layer) | PILOT_K=%d\n",
+    if(g_pilot_real) printf("PILOT_REAL: %ld load cross-layer completati, %ld scartati (main gia' sul layer), %ld differiti (LAYERED: pool critico attivo) | PILOT_K=%d\n",
         (long)atomic_load_explicit(&g_pilot_loads,memory_order_relaxed),
-        (long)atomic_load_explicit(&g_pilot_drops,memory_order_relaxed), g_pilot_k);
+        (long)atomic_load_explicit(&g_pilot_drops,memory_order_relaxed),
+        (long)atomic_load_explicit(&g_pilot_deferred,memory_order_relaxed), g_pilot_k);
     if(g_looka){
         const char *nm[3]={"previous token (=SPEC prefetch)","layer input, skip attention","next layer (one step ahead)"};
         printf("LOOKAHEAD routing — recall of true experts in predicted top-8:\n");
