@@ -2281,10 +2281,41 @@ static void pin_load(Model *m, const char *statspath, double gb){
 }
 
 static double g_mem_avail_boot=0;   /* MemAvailable all'avvio, prima di caricare il modello */
+#ifndef __APPLE__
+/* ZFS ARC recuperabile (byte): la cache ARC di ZFSonLinux vive fuori dal page
+ * cache del kernel e NON viene contata in MemAvailable, per cui su un host ZFS
+ * con l'ARC pieno MemAvailable puo' sotto-riportare la RAM libera di centinaia
+ * di GB — castrando la cache expert (viste hit-rate ~6% con 200 GB in ARC).
+ * Quantita' SICURA da restituire = quanto l'ARC puo' liberare SUBITO sotto
+ * pressione: la somma delle liste evictable (mru/mfu, data+metadata), MAI
+ * (size - c_min). Quest'ultima e' solo un tetto: include anon/dirty in
+ * writeback e metadati "held" che NON si liberano, quindi sovrastimerebbe la RAM
+ * e rischierebbe un OOM-kill a meta' generazione (vedi commento in cap_for_ram).
+ * Ritorno min(evictable, size - c_min): l'ARC non scende comunque sotto c_min,
+ * e evictable<=size copre da solo il caso c_min assente. File assente / campi
+ * mancanti / non-ZFS -> 0 (nessun contributo, si ricade su MemAvailable). */
+static double zfs_arc_reclaimable_bytes(void){
+    FILE *f=fopen("/proc/spl/kstat/zfs/arcstats","r"); if(!f) return 0;
+    char ln[256], name[64]; long long v; double size=0, cmin=0, evict=0;
+    while(fgets(ln,sizeof(ln),f)){
+        if(sscanf(ln,"%63s %*d %lld",name,&v)!=2) continue;
+        if(!strcmp(name,"size")) size=(double)v;
+        else if(!strcmp(name,"c_min")) cmin=(double)v;
+        else if(!strcmp(name,"mru_evictable_data")||!strcmp(name,"mru_evictable_metadata")
+             || !strcmp(name,"mfu_evictable_data")||!strcmp(name,"mfu_evictable_metadata"))
+            evict+=(double)v;
+    }
+    fclose(f);
+    double floor_room = size - cmin;                 /* l'ARC non si contrae sotto c_min */
+    double r = evict<floor_room ? evict : floor_room;
+    return r>0 ? r : 0;
+}
+#endif
 /* RAM disponibile ADESSO (GB): e' il tetto vero, non il totale. Linux: MemAvailable
- * da /proc/meminfo. macOS: pagine free+inactive+purgeable da host_statistics64
- * (stessa semantica: recuperabili senza swap). Senza questo ramo il fallback
- * "assumo 8 GB" castrava la cache expert proprio sulle macchine con piu' RAM. */
+ * da /proc/meminfo, piu' l'ARC ZFS recuperabile che MemAvailable ignora. macOS:
+ * pagine free+inactive+purgeable da host_statistics64 (stessa semantica:
+ * recuperabili senza swap). Senza questo ramo il fallback "assumo 8 GB"
+ * castrava la cache expert proprio sulle macchine con piu' RAM. */
 static double mem_available_gb(void){
 #ifdef __APPLE__
     mach_msg_type_number_t cnt=HOST_VM_INFO64_COUNT;
@@ -2296,7 +2327,7 @@ static double mem_available_gb(void){
     FILE *f=fopen("/proc/meminfo","r"); if(!f) return 0;
     char ln[256]; double kb=0;
     while(fgets(ln,sizeof(ln),f)) if(sscanf(ln,"MemAvailable: %lf",&kb)==1) break;
-    fclose(f); return kb/1e6;
+    fclose(f); return kb/1e6 + zfs_arc_reclaimable_bytes()/1e9;
 #endif
 }
 
