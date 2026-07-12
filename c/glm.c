@@ -1054,19 +1054,32 @@ typedef struct {
 } PipePool;
 static PipePool g_pp;
 
+/* UNIFIED pool: instead of a dedicated PILOT thread, the PIPE workers themselves
+ * drain the pilot ring (speculative cross-layer loads) once the critical block is
+ * done — one thread pool, one NVMe queue, critical-first. Only ONE worker drains
+ * the ring at a time (g_spec_busy), preserving the pilot handshake's single-writer
+ * property; the other workers stay free for the next critical block. */
+static _Atomic int g_spec_busy=0;
+static void pilot_realload(Model *m, int layer, int eid);   /* fwd: now invoked by pipe workers */
+static int  pilot_pop(int *layer, int *eid);                /* fwd: single-consumer ring pop */
+static int  spec_pending(void);                             /* fwd: pilot ring non-empty? */
+
 static void *pipe_worker(void *arg){
     (void)arg; PipePool *p=&g_pp; uint64_t seen=0;
     for(;;){
         pthread_mutex_lock(&p->mx);
-        while((atomic_load_explicit(&p->cur,memory_order_relaxed)>>8)==seen)
+        while((atomic_load_explicit(&p->cur,memory_order_relaxed)>>8)==seen           /* no new critical block */
+              && !(g_pilot_real && spec_pending()                                      /* and no drainable speculative work */
+                   && atomic_load_explicit(&g_spec_busy,memory_order_relaxed)==0))
             pthread_cond_wait(&p->cv,&p->mx);
         pthread_mutex_unlock(&p->mx);
+        /* 1) CRITICAL: drain the current block first (priority over speculation) */
         for(;;){
             uint64_t c=atomic_load_explicit(&p->cur,memory_order_acquire);
             seen=c>>8;
             uint32_t i=(uint32_t)(c & 0xFF);
             if(i >= (uint32_t)atomic_load_explicit(&p->njobs,memory_order_relaxed))
-                break;                                /* batch drained → re-park */
+                break;                                /* batch drained → try speculative, then re-park */
             if(atomic_compare_exchange_weak_explicit(&p->cur,&c,c+1,
                     memory_order_acq_rel,memory_order_relaxed)){
                 int L  =atomic_load_explicit(&p->layer,memory_order_relaxed);
@@ -1075,6 +1088,16 @@ static void *pipe_worker(void *arg){
                 atomic_store_explicit(&p->ready[i],1,memory_order_release);
             }
             /* CAS failed → another worker advanced index (or gen advanced): re-loop */
+        }
+        /* 2) SPECULATIVE (UNIFIED): exactly one worker drains the pilot ring in the
+         * idle window, stopping the instant a new critical block is published — so
+         * cross-layer prefetch uses the same pool but never delays a needed load. */
+        if(g_pilot_real && atomic_exchange_explicit(&g_spec_busy,1,memory_order_acquire)==0){
+            int L,E;
+            while((atomic_load_explicit(&p->cur,memory_order_relaxed)>>8)==seen && pilot_pop(&L,&E))
+                pilot_realload(p->m,L,E);
+            atomic_store_explicit(&g_spec_busy,0,memory_order_release);
+            if(spec_pending()){ pthread_mutex_lock(&p->mx); pthread_cond_broadcast(&p->cv); pthread_mutex_unlock(&p->mx); }
         }
     }
     return NULL;
@@ -1498,6 +1521,19 @@ static void la_predict(Model *m, int target, const float *h, int kind){
 static struct { int l,e; } pilot_q[4096];
 static volatile unsigned pilot_w=0, pilot_r=0;
 static Model *pilot_m=NULL;
+/* UNIFIED: ring emptiness + single-consumer pop. Only the worker holding g_spec_busy
+ * calls pilot_pop, so the ring stays 1-producer/1-consumer even across the pool. */
+static int spec_pending(void){
+    return __atomic_load_n(&pilot_r,__ATOMIC_RELAXED) != __atomic_load_n(&pilot_w,__ATOMIC_ACQUIRE);
+}
+static int pilot_pop(int *layer, int *eid){
+    unsigned r=__atomic_load_n(&pilot_r,__ATOMIC_RELAXED);
+    unsigned w=__atomic_load_n(&pilot_w,__ATOMIC_ACQUIRE);
+    if(r==w) return 0;
+    *layer=pilot_q[r&4095].l; *eid=pilot_q[r&4095].e;
+    __atomic_store_n(&pilot_r,r+1,__ATOMIC_RELEASE);
+    return 1;
+}
 /* PILOT_REAL: load VERO dell'expert predetto dentro la LRU del layer FUTURO. Vedi
  * l'invariante di sicurezza accanto a g_pilot_real. Il pread (lento) gira FUORI dal lock;
  * il lock protegge solo la scelta/pubblicazione dello slot e l'handshake col main. */
@@ -1549,7 +1585,10 @@ static void *pilot_worker(void *arg){
 static void pilot_prefetch(Model *m, int lnext, const float *x, int S){
     Cfg *c=&m->c; Layer *l=&m->L[lnext]; int D=c->hidden, E=c->n_experts;
     int K = g_pilot_k<c->topk ? g_pilot_k : c->topk;
-    if(!pilot_m){ pilot_m=m; pthread_t t; pthread_create(&t,NULL,pilot_worker,NULL); }
+    if(!pilot_m){ pilot_m=m;
+        if(g_pilot_real) pipe_init(m);                            /* UNIFIED: pipe workers service real cross-layer loads */
+        else { pthread_t t; pthread_create(&t,NULL,pilot_worker,NULL); }  /* hint-only keeps its light dedicated thread */
+    }
     float *nrm=falloc(D), *ch=falloc(E);
     for(int s=0;s<S;s++){
         rmsnorm(nrm, x+(int64_t)s*D, l->post_ln, D, c->eps);
@@ -1580,6 +1619,10 @@ static void pilot_prefetch(Model *m, int lnext, const float *x, int S){
                 }
             }
         }
+    }
+    /* UNIFIED: wake a pipe worker to drain the speculative jobs we just enqueued. */
+    if(g_pilot_real && g_pp.started){
+        pthread_mutex_lock(&g_pp.mx); pthread_cond_broadcast(&g_pp.cv); pthread_mutex_unlock(&g_pp.mx);
     }
     free(nrm); free(ch);
 }
