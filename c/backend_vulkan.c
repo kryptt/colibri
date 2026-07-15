@@ -216,7 +216,21 @@ void coli_vk_mem_info(size_t *used, size_t *count) {
 
 static int upload_tensor(ColiVkTensor **out, const void *weights, const float *scales,
                          int fmt, int I, int O) {
-    if (*out) return (*out)->fmt == fmt && (*out)->I == I && (*out)->O == O;
+    if (*out) {
+        if ((*out)->fmt == fmt && (*out)->I == I && (*out)->O == O) return 1;
+        // Same slot, different content shape/format: this is expected when the CPU
+        // engine dynamically switches a tensor's quantization format between the
+        // batched prefill pass and single-token decode (see matmul_qt's IDOT S-gate).
+        // qt_vk_reset() only invalidates on an expert-identity change, not a format
+        // change for the same expert, so we self-heal here: drop the stale device
+        // copy and fall through to a fresh upload rather than permanently disabling
+        // GPU offload for this slot.
+        vkDestroyBuffer(G.dev, (*out)->wbuf, NULL); vkFreeMemory(G.dev, (*out)->wmem, NULL);
+        vkDestroyBuffer(G.dev, (*out)->sbuf, NULL); vkFreeMemory(G.dev, (*out)->smem, NULL);
+        __atomic_sub_fetch(&G.used_bytes, (*out)->wbytes + (size_t)(*out)->O * sizeof(float), __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&G.tensor_count, 1, __ATOMIC_RELAXED);
+        free(*out); *out = NULL;
+    }
     if (fmt != 1 && fmt != 2) return 0;
     ColiVkTensor *t = calloc(1, sizeof(*t));
     if (!t) return 0;
